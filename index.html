@@ -1,0 +1,358 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>EPO Patent Search — TriangleIP</title>
+  <link rel="stylesheet" href="/static/tip_design.css" />
+  <script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+  <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+  <script src="https://unpkg.com/htm@3/dist/htm.umd.js"></script>
+</head>
+<body>
+  <div id="root"></div>
+  <script>
+    const { useState, useEffect, useRef, useCallback } = React;
+    const html = htm.bind(React.createElement);
+    const USER_REQUEST = "Build an EPO Patent Search page using the European Patent Office OPS API. Authentication is OAuth2 (two steps) — implement exactly this:\nStep 1 — get an access token (before any search; cache it):\n- POST /api/epo-access-token/\n- Header Content-Type: application/x-www-form-urlencoded\n- Body: the raw string grant_type=client_credentials\n- (Auth is attached server-side — send no auth header yourself on this call.)\n- Response JSON: { \"access_token\": \"...\", \"token_type\": \"Bearer\", \"expires_in\": \"1200\" }. Store access_token plus an expiry (now + expires_in seconds) in state. Reuse it while valid; re-fetch when missing or expired. If this call 404s, retry once against /api/epo-access-token/auth/accesstoken.\n\nStep 2 — search using that token:\n- GET /api/epo-resource/published-data/search?q=<the user's query>\n- Headers: Authorization: Bearer <access_token> and Accept: application/json\n- The response is nested under ops:world-patent-data. Extract the result list and show, per result, the publication number (country + doc-number + kind) and any available title. Degrade gracefully if the shape differs.\n\nUI: a search box (placeholder plastic bottle), a Search button, loading state, an error card showing the upstream status + message, and a results list. Show a placeholder before the first search.\n\nDiagnostics panel (required): use a callApi() helper and const [apiCalls, setApiCalls] = useState([]) declared inside the App() component. Log both calls (token POST and search GET) with method, full path, status, and a short response-body preview. Mask the token and never log any secret.\n\nUse only real data from these calls — no mock or sample data.";
+
+    function App() {
+      const [query, setQuery] = useState('');
+      const [loading, setLoading] = useState(false);
+      const [tokenLoading, setTokenLoading] = useState(false);
+      const [error, setError] = useState(null);
+      const [results, setResults] = useState(null);
+      const [accessToken, setAccessToken] = useState(null);
+      const [tokenExpiry, setTokenExpiry] = useState(0);
+      const [apiCalls, setApiCalls] = useState([]);
+      const [searched, setSearched] = useState(false);
+      const inputRef = useRef(null);
+
+      // callApi helper — routes every request through here for diagnostics
+      async function callApi(method, path, opts, meta) {
+        const res = await fetch(path, { method, ...(opts || {}) });
+        const raw = await res.text();
+        let body;
+        try { body = JSON.parse(raw); } catch { body = raw; }
+        setApiCalls(prev => prev.concat([{
+          method,
+          path,
+          status: res.status,
+          ok: res.ok,
+          input: (meta && meta.input) || null,
+          output: meta && meta.output ? meta.output(body) : body,
+          mapping: (meta && meta.mapping) || null,
+        }]));
+        if (!res.ok) throw new Error('HTTP ' + res.status + (typeof body === 'string' ? ': ' + body.substring(0, 200) : ''));
+        return body;
+      }
+
+      // Get or refresh the EPO access token
+      async function ensureToken() {
+        const now = Math.floor(Date.now() / 1000);
+        if (accessToken && tokenExpiry > now + 30) {
+          return accessToken;
+        }
+        setTokenLoading(true);
+        try {
+          let body = await callApi('POST', '/api/epo-access-token/', {
+            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+            body: 'grant_type=client_credentials',
+          }, {
+            input: 'grant_type=client_credentials',
+            output: (b) => {
+              if (b && b.access_token) {
+                return { access_token: '***masked***', token_type: b.token_type, expires_in: b.expires_in };
+              }
+              return b;
+            },
+            mapping: 'access_token -> cached for search Authorization header',
+          });
+          if (!body || !body.access_token) {
+            throw new Error('No access_token in response');
+          }
+          const expiresIn = parseInt(body.expires_in, 10) || 1200;
+          setAccessToken(body.access_token);
+          setTokenExpiry(now + expiresIn);
+          setTokenLoading(false);
+          return body.access_token;
+        } catch (err) {
+          // If 404, retry against /api/epo-access-token/auth/accesstoken
+          if (err.message && err.message.includes('404')) {
+            try {
+              let body2 = await callApi('POST', '/api/epo-access-token/auth/accesstoken', {
+                headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+                body: 'grant_type=client_credentials',
+              }, {
+                input: 'grant_type=client_credentials (retry path)',
+                output: (b) => {
+                  if (b && b.access_token) {
+                    return { access_token: '***masked***', token_type: b.token_type, expires_in: b.expires_in };
+                  }
+                  return b;
+                },
+                mapping: 'access_token -> cached for search Authorization header (retry)',
+              });
+              if (!body2 || !body2.access_token) {
+                throw new Error('No access_token in retry response');
+              }
+              const expiresIn2 = parseInt(body2.expires_in, 10) || 1200;
+              setAccessToken(body2.access_token);
+              setTokenExpiry(now + expiresIn2);
+              setTokenLoading(false);
+              return body2.access_token;
+            } catch (retryErr) {
+              setTokenLoading(false);
+              throw retryErr;
+            }
+          }
+          setTokenLoading(false);
+          throw err;
+        }
+      }
+
+      // Extract results from EPO response, degrading gracefully
+      function extractResults(data) {
+        try {
+          const wpd = data && data['ops:world-patent-data'];
+          if (!wpd) return { results: [], total: 0, rawHint: 'No ops:world-patent-data key' };
+          const biblioSearch = wpd['ops:biblio-search'] || wpd['ops:search-result'] || {};
+          const resultList = biblioSearch['ops:search-result'] || biblioSearch;
+          const resultsArr = resultList['ops:result'] || resultList;
+          const items = Array.isArray(resultsArr) ? resultsArr : (resultsArr ? [resultsArr] : []);
+          const total = resultList && resultList['@total-result-count'] ? parseInt(resultList['@total-result-count'], 10) : items.length;
+          const parsed = items.map(item => {
+            const biblio = item['ops:bibliographic-data'] || item;
+            const pubRef = biblio['ops:publication-reference'] || biblio;
+            const docId = pubRef && pubRef['document-id'];
+            const pubNum = Array.isArray(docId) ? docId.find(d => (d['@document-id-type'] || d.documentIdType) === 'docdb') || docId[0] : docId;
+            const country = (pubNum && (pubNum['@country'] || pubNum.country)) || '';
+            const docNumber = (pubNum && (pubNum['@doc-number'] || pubNum.docNumber)) || '';
+            const kind = (pubNum && (pubNum['@kind'] || pubNum.kind)) || '';
+            const titleObj = biblio['ops:invention-title'] || biblio['invention-title'];
+            let title = '';
+            if (titleObj) {
+              if (typeof titleObj === 'string') {
+                title = titleObj;
+              } else if (titleObj && titleObj.$) {
+                title = titleObj.$;
+              } else if (Array.isArray(titleObj) && titleObj.length > 0) {
+                const first = titleObj[0];
+                title = typeof first === 'string' ? first : (first && first.$ ? first.$ : '');
+              }
+            }
+            return {
+              publication: country + docNumber + (kind ? ' ' + kind : ''),
+              title: title || 'No title available',
+            };
+          });
+          return { results: parsed, total, rawHint: null };
+        } catch (e) {
+          return { results: [], total: 0, rawHint: 'Parse error: ' + e.message };
+        }
+      }
+
+      // Handle search
+      async function handleSearch() {
+        const q = query.trim();
+        if (!q) return;
+        setLoading(true);
+        setError(null);
+        setResults(null);
+        setSearched(true);
+        try {
+          const token = await ensureToken();
+          const searchBody = await callApi('GET', '/api/epo-resource/published-data/search?q=' + encodeURIComponent(q), {
+            headers: {
+              'Authorization': 'Bearer ' + token,
+              'Accept': 'application/json',
+            },
+          }, {
+            input: 'q=' + q,
+            output: (b) => {
+              // Return a preview, masking large payloads
+              if (typeof b === 'string') return b.substring(0, 300);
+              const preview = {};
+              if (b['ops:world-patent-data']) preview['ops:world-patent-data'] = '(nested response — see results above)';
+              if (b.message) preview.message = b.message;
+              if (b.error) preview.error = b.error;
+              return Object.keys(preview).length > 0 ? preview : '(response received)';
+            },
+            mapping: 'ops:world-patent-data -> results list with publication number + title',
+          });
+          const extracted = extractResults(searchBody);
+          setResults(extracted);
+        } catch (err) {
+          setError(err.message || 'Search failed');
+        } finally {
+          setLoading(false);
+        }
+      }
+
+      function handleKeyDown(e) {
+        if (e.key === 'Enter') handleSearch();
+      }
+
+      // Render
+      return html`
+        <div className="tip-page">
+          <nav className="tip-navbar">
+            <a className="tip-navbar-brand" href="/">TriangleIP</a>
+            <span style=${{ marginLeft: 'auto', color: 'var(--tip-text-secondary)', fontSize: '0.875rem' }}>EPO Patent Search</span>
+          </nav>
+
+          <h1 className="tip-page-title">EPO Patent Search</h1>
+          <p style=${{ color: 'var(--tip-text-secondary)', marginBottom: '1.5rem', maxWidth: '640px' }}>
+            Search published patent data via the European Patent Office OPS API. Enter a query such as a keyword, publication number, or applicant name.
+          </p>
+
+          <div className="tip-card" style=${{ marginBottom: '1.5rem' }}>
+            <div style=${{ display: 'flex', gap: '0.75rem', alignItems: 'center', flexWrap: 'wrap' }}>
+              <input
+                ref=${inputRef}
+                type="text"
+                className="tip-input"
+                placeholder="plastic bottle"
+                value=${query}
+                onInput=${(e) => setQuery(e.target.value)}
+                onKeyDown=${handleKeyDown}
+                style=${{ flex: 1, minWidth: '200px', padding: '0.5rem 0.75rem', borderRadius: '6px', border: '1px solid var(--tip-border, #d0d5dd)', fontSize: '0.9375rem', outline: 'none' }}
+                disabled=${loading}
+              />
+              <button
+                className="tip-btn tip-btn-primary"
+                onClick=${handleSearch}
+                disabled=${loading || !query.trim()}
+                style=${{ whiteSpace: 'nowrap' }}
+              >
+                ${loading ? 'Searching\u2026' : 'Search'}
+              </button>
+            </div>
+            ${tokenLoading && html`
+              <div style=${{ marginTop: '0.75rem', fontSize: '0.8125rem', color: 'var(--tip-text-secondary)' }}>
+                Authenticating with EPO\u2026
+              </div>
+            `}
+          </div>
+
+          ${error && html`
+            <div className="tip-card" style=${{ marginBottom: '1.5rem', borderLeft: '4px solid var(--tip-error, #dc3545)' }}>
+              <div style=${{ fontWeight: 600, marginBottom: '0.25rem', color: 'var(--tip-error, #dc3545)' }}>Error</div>
+              <div style=${{ fontSize: '0.875rem', color: 'var(--tip-text-secondary)' }}>${error}</div>
+            </div>
+          `}
+
+          ${loading && html`
+            <div className="tip-card" style=${{ marginBottom: '1.5rem', textAlign: 'center', padding: '2rem' }}>
+              <div style=${{ color: 'var(--tip-text-secondary)' }}>Loading results\u2026</div>
+            </div>
+          `}
+
+          ${!loading && results && html`
+            <div className="tip-card" style=${{ marginBottom: '1.5rem' }}>
+              <div style=${{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1rem' }}>
+                <h2 style=${{ fontSize: '1.125rem', fontWeight: 600, margin: 0 }}>Results</h2>
+                <span className="tip-tag tip-tag-primary">${results.total} found</span>
+              </div>
+              ${results.rawHint && html`
+                <div style=${{ fontSize: '0.8125rem', color: 'var(--tip-text-secondary)', marginBottom: '0.75rem', fontStyle: 'italic' }}>${results.rawHint}</div>
+              `}
+              ${results.results.length === 0 && !results.rawHint && html`
+                <div style=${{ color: 'var(--tip-text-secondary)', padding: '1rem 0' }}>No results found for your query.</div>
+              `}
+              ${results.results.length > 0 && html`
+                <div className="tip-table-wrap">
+                  <table className="tip-table">
+                    <thead>
+                      <tr>
+                        <th>#</th>
+                        <th>Publication Number</th>
+                        <th>Title</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      ${results.results.map((r, i) => html`
+                        <tr key=${i}>
+                          <td>${i + 1}</td>
+                          <td style=${{ fontFamily: 'monospace', fontSize: '0.875rem' }}>${r.publication}</td>
+                          <td>${r.title}</td>
+                        </tr>
+                      `)}
+                    </tbody>
+                  </table>
+                </div>
+              `}
+            </div>
+          `}
+
+          ${!loading && !results && !error && !searched && html`
+            <div className="tip-card" style=${{ textAlign: 'center', padding: '3rem 2rem', color: 'var(--tip-text-secondary)' }}>
+              <div style=${{ fontSize: '2rem', marginBottom: '0.5rem' }}>🔍</div>
+              <div style=${{ fontSize: '1rem', fontWeight: 500, marginBottom: '0.25rem' }}>Search EPO Published Data</div>
+              <div style=${{ fontSize: '0.875rem' }}>Enter a query above and click Search to find patents via the EPO OPS API.</div>
+            </div>
+          `}
+
+          ${!loading && !results && !error && searched && html`
+            <div className="tip-card" style=${{ textAlign: 'center', padding: '2rem', color: 'var(--tip-text-secondary)' }}>
+              No results to display. Try a different query.
+            </div>
+          `}
+
+          ${!loading && results && results.results.length === 0 && html`
+            <div className="tip-card" style=${{ textAlign: 'center', padding: '2rem', color: 'var(--tip-text-secondary)' }}>
+              No matching patents found. Try adjusting your search terms.
+            </div>
+          `}
+
+          <div className="tip-card" style=${{ marginTop: '2rem' }}>
+            <details>
+              <summary style=${{ cursor: 'pointer', fontWeight: 600, fontSize: '0.9375rem', color: 'var(--tip-primary)' }}>Diagnostics</summary>
+              <div style=${{ marginTop: '1rem' }}>
+                <div style=${{ marginBottom: '0.75rem', fontSize: '0.8125rem', color: 'var(--tip-text-secondary)' }}>
+                  <strong>Request:</strong> ${USER_REQUEST}
+                </div>
+                ${apiCalls.length === 0 && html`
+                  <div style=${{ fontSize: '0.8125rem', color: 'var(--tip-text-secondary)', fontStyle: 'italic' }}>No API calls yet.</div>
+                `}
+                ${apiCalls.length > 0 && html`
+                  <div className="tip-table-wrap">
+                    <table className="tip-table" style=${{ fontSize: '0.8125rem' }}>
+                      <thead>
+                        <tr>
+                          <th>#</th>
+                          <th>Method</th>
+                          <th>Path</th>
+                          <th>Status</th>
+                          <th>Input</th>
+                          <th>Output (preview)</th>
+                          <th>Field Mapping</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        ${apiCalls.map((c, i) => html`
+                          <tr key=${i}>
+                            <td>${i + 1}</td>
+                            <td><span className="tip-tag ${c.ok ? 'tip-tag-success' : 'tip-tag-error'}">${c.method}</span></td>
+                            <td style=${{ fontFamily: 'monospace', wordBreak: 'break-all' }}>${c.path}</td>
+                            <td><span className="tip-tag ${c.ok ? 'tip-tag-success' : 'tip-tag-error'}">${c.status}</span></td>
+                            <td>${c.input || '\u2014'}</td>
+                            <td style=${{ maxWidth: '320px', wordBreak: 'break-all' }}>${typeof c.output === 'object' ? JSON.stringify(c.output, null, 1) : String(c.output).substring(0, 300)}</td>
+                            <td style=${{ fontSize: '0.75rem', color: 'var(--tip-text-secondary)' }}>${c.mapping || '\u2014'}</td>
+                          </tr>
+                        `)}
+                      </tbody>
+                    </table>
+                  </div>
+                `}
+              </div>
+            </details>
+          </div>
+        </div>
+      `;
+    }
+
+    ReactDOM.createRoot(document.getElementById('root')).render(html`<${App} />`);
+  </script>
+</body>
+</html>
